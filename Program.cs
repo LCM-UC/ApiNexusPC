@@ -120,7 +120,7 @@ var componentes = new List<ComponenteDto>
         Precio = 219.99,
         Stock = 14,
         Descripcion = "Tarjeta madre ATX para socket AM5 con soporte DDR5, PCIe 5.0 y Wi-Fi 6",
-        Imagen = "https://lh3.googleusercontent.com/aida-public/AB6AXuBPX3qYm8E5QvX6e2gqLg-X8yJqjO2G-cI"
+        Imagen = "https://lh3.googleusercontent.com/aida-public/AB6AXuCGsuCX4K4FAcDiwVz0x_Rqj2xV7HQmJqRRPYpcZR2LwRF9ITJaCkLd8MQluIVLbWvVaAjKMId5Kr3WLKL-S1czps2PqD0b3sBX3bw_8OyR4WR_bxqOC_l7FKo8XRFikvCTria0hUdQzFcx0n60teF6cFdCofpQE98vXH-nf6LfIQZSIgBez8Kj65ipsHRreDaxeNzwHC6-OTV7HXqjs8RKFc_D9qu7DMxwv0kWKJxdqSkSoBw6AXx_Qg"
     },
     new ComponenteDto
     {
