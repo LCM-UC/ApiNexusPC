@@ -113,15 +113,37 @@ app.MapGet("/health", () => Results.Ok(new
 // Endpoints REST para Componentes
 var api = app.MapGroup("/api/componentes");
 
-// Listar todos los componentes
+// Listar todos los componentes (con caché en memoria de 120s y respaldo ante fallos)
 api.MapGet("/", async (ComponenteRepository repo, CancellationToken ct) =>
-    Results.Ok(await repo.GetAllAsync(ct)));
+{
+    try
+    {
+        return Results.Ok(await repo.GetAllAsync(ct));
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[GET /api/componentes] Error: {ex}");
+        return Results.Json(
+            new { message = "No se pudo consultar Firestore en este momento.", detail = ex.Message, code = "FIRESTORE_ERROR" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+});
 
 // Obtener un componente por ID
 api.MapGet("/{id}", async (string id, ComponenteRepository repo, CancellationToken ct) =>
 {
-    var item = await repo.GetAsync(id, ct);
-    return item is null ? Results.NotFound(new { message = $"Componente #{id} no encontrado." }) : Results.Ok(item);
+    try
+    {
+        var item = await repo.GetAsync(id, ct);
+        return item is null ? Results.NotFound(new { message = $"Componente #{id} no encontrado." }) : Results.Ok(item);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[GET /api/componentes/{id}] Error: {ex}");
+        return Results.Json(
+            new { message = "Error al consultar el componente en Firestore.", detail = ex.Message, code = "FIRESTORE_ERROR" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 });
 
 // Crear nuevo componente

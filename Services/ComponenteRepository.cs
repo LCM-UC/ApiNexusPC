@@ -5,25 +5,79 @@ namespace ApiNexusPC.Services;
 
 public sealed class ComponenteRepository(FirestoreDb db)
 {
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(120);
+    private static readonly SemaphoreSlim CacheLock = new(1, 1);
+    private static IReadOnlyList<Componente>? _cachedItems;
+    private static IReadOnlyList<Componente>? _lastKnownSnapshot;
+    private static DateTime _cacheExpiresAtUtc = DateTime.MinValue;
+
     private CollectionReference Collection => db.Collection("componentes");
+
+    private static bool HasValidCache() =>
+        _cachedItems is not null && DateTime.UtcNow < _cacheExpiresAtUtc;
+
+    private static void InvalidateCache()
+    {
+        _cachedItems = null;
+        _cacheExpiresAtUtc = DateTime.MinValue;
+    }
 
     public async Task<IReadOnlyList<Componente>> GetAllAsync(CancellationToken ct = default)
     {
-        var snapshot = await Collection.GetSnapshotAsync(ct);
-        return snapshot.Documents
-            .Select(d =>
+        if (HasValidCache())
+        {
+            return _cachedItems!;
+        }
+
+        await CacheLock.WaitAsync(ct);
+        try
+        {
+            if (HasValidCache())
             {
-                var item = d.ConvertTo<Componente>();
-                item.Id = d.Id;
-                return item;
-            })
-            .Where(x => !x.Deleted)
-            .OrderBy(x => x.Nombre)
-            .ToList();
+                return _cachedItems!;
+            }
+
+            try
+            {
+                var snapshot = await Collection.GetSnapshotAsync(ct);
+                var items = snapshot.Documents
+                    .Select(d =>
+                    {
+                        var item = d.ConvertTo<Componente>();
+                        item.Id = d.Id;
+                        return item;
+                    })
+                    .Where(x => !x.Deleted)
+                    .OrderBy(x => x.Nombre)
+                    .ToList()
+                    .AsReadOnly();
+
+                _cachedItems = items;
+                _lastKnownSnapshot = items;
+                _cacheExpiresAtUtc = DateTime.UtcNow.Add(CacheTtl);
+                return items;
+            }
+            catch (Exception ex) when (_lastKnownSnapshot is not null)
+            {
+                Console.Error.WriteLine($"[ComponenteRepository] Error al consultar Firestore, usando caché de respaldo: {ex.Message}");
+                _cachedItems = _lastKnownSnapshot;
+                _cacheExpiresAtUtc = DateTime.UtcNow.AddSeconds(30);
+                return _lastKnownSnapshot;
+            }
+        }
+        finally
+        {
+            CacheLock.Release();
+        }
     }
 
     public async Task<Componente?> GetAsync(string id, CancellationToken ct = default)
     {
+        if (HasValidCache())
+        {
+            return _cachedItems!.FirstOrDefault(x => x.Id == id);
+        }
+
         var snap = await Collection.Document(id).GetSnapshotAsync(ct);
         if (!snap.Exists) return null;
         var item = snap.ConvertTo<Componente>();
@@ -49,13 +103,14 @@ public sealed class ComponenteRepository(FirestoreDb db)
             UpdatedAtUtc = DateTime.UtcNow
         };
         await doc.SetAsync(item, cancellationToken: ct);
+        InvalidateCache();
         return item;
     }
 
     public async Task<Componente?> UpdateAsync(string id, ComponenteUpdate input, CancellationToken ct = default)
     {
         var doc = Collection.Document(id);
-        return await db.RunTransactionAsync(async transaction =>
+        var updated = await db.RunTransactionAsync(async transaction =>
         {
             var snap = await transaction.GetSnapshotAsync(doc);
             if (!snap.Exists) return null;
@@ -67,7 +122,7 @@ public sealed class ComponenteRepository(FirestoreDb db)
                     $"Conflicto de concurrencia en #{id}: El componente cambió en otro dispositivo. Versión actual en Firestore: {current.Version}.");
             }
 
-            var updated = new Componente
+            var next = new Componente
             {
                 Id = current.Id,
                 Nombre = input.Nombre.Trim(),
@@ -81,15 +136,21 @@ public sealed class ComponenteRepository(FirestoreDb db)
                 Deleted = false,
                 UpdatedAtUtc = DateTime.UtcNow
             };
-            transaction.Set(doc, updated);
-            return updated;
+            transaction.Set(doc, next);
+            return next;
         }, cancellationToken: ct);
+
+        if (updated is not null)
+        {
+            InvalidateCache();
+        }
+        return updated;
     }
 
     public async Task<bool> DeleteAsync(string id, int baseVersion, CancellationToken ct = default)
     {
         var doc = Collection.Document(id);
-        return await db.RunTransactionAsync(async transaction =>
+        var deleted = await db.RunTransactionAsync(async transaction =>
         {
             var snap = await transaction.GetSnapshotAsync(doc);
             if (!snap.Exists) return false;
@@ -108,6 +169,12 @@ public sealed class ComponenteRepository(FirestoreDb db)
             transaction.Set(doc, current);
             return true;
         }, cancellationToken: ct);
+
+        if (deleted)
+        {
+            InvalidateCache();
+        }
+        return deleted;
     }
 
     public async Task<int> SeedInitialDataAsync(CancellationToken ct = default)
@@ -130,6 +197,7 @@ public sealed class ComponenteRepository(FirestoreDb db)
             batch.Set(doc, c);
         }
         await batch.CommitAsync(ct);
+        InvalidateCache();
         return semillas.Count;
     }
 
