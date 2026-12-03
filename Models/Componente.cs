@@ -59,3 +59,9 @@ public sealed record ComponenteUpdate(
     string? Imagen,
     int BaseVersion
 );
+
+public sealed record AdminLoginRequest(string Usuario, string Password);
+
+public sealed record CheckoutItemInput(string Id, int Cantidad);
+
+public sealed record CheckoutRequest(IReadOnlyList<CheckoutItemInput> Items);

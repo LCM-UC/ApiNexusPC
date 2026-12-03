@@ -201,6 +201,52 @@ public sealed class ComponenteRepository(FirestoreDb db)
         return semillas.Count;
     }
 
+    public async Task<IReadOnlyList<Componente>> CheckoutAsync(IReadOnlyList<CheckoutItemInput> items, CancellationToken ct = default)
+    {
+        var grouped = items
+            .GroupBy(i => i.Id)
+            .Select(g => new CheckoutItemInput(g.Key, g.Sum(x => x.Cantidad)))
+            .ToList();
+
+        var updatedItems = await db.RunTransactionAsync(async transaction =>
+        {
+            var snapshots = new List<(DocumentReference Doc, Componente Item, int Cantidad)>();
+
+            // Firestore requiere leer todos los documentos antes de escribir en la transacción
+            foreach (var entry in grouped)
+            {
+                var doc = Collection.Document(entry.Id);
+                var snap = await transaction.GetSnapshotAsync(doc);
+                if (!snap.Exists)
+                    throw new KeyNotFoundException($"Componente #{entry.Id} no encontrado.");
+
+                var current = snap.ConvertTo<Componente>();
+                current.Id = snap.Id;
+                if (current.Deleted)
+                    throw new KeyNotFoundException($"Componente #{entry.Id} no disponible.");
+                if (current.Stock < entry.Cantidad)
+                    throw new InvalidOperationException($"Stock insuficiente para \"{current.Nombre}\" (disponibles: {current.Stock}).");
+
+                snapshots.Add((doc, current, entry.Cantidad));
+            }
+
+            var result = new List<Componente>();
+            var now = DateTime.UtcNow;
+            foreach (var (doc, current, cantidad) in snapshots)
+            {
+                current.Stock -= cantidad;
+                current.Version++;
+                current.UpdatedAtUtc = now;
+                transaction.Set(doc, current);
+                result.Add(current);
+            }
+            return result;
+        }, cancellationToken: ct);
+
+        InvalidateCache();
+        return updatedItems;
+    }
+
     public static List<Componente> ObtenerSemillas() => new()
     {
         new Componente { Nombre = "AMD Ryzen 7 7800X3D", Categoria = "Procesadores", Marca = "AMD", Precio = 449.99, Stock = 15, Descripcion = "Procesador de 8 núcleos y 16 hilos con tecnología 3D V-Cache", Imagen = "https://lh3.googleusercontent.com/aida-public/AB6AXuAW7xCPjo4FVGshTZgMVI6XT7VpplzFRPEvomG9fkNaA2hr8rncx12NReZMfN9pckPqAQhYxhOVQJ6WBgm3mHbJcbBRnDZ-Xc7peknR1ozA_FqA-g5czVt1rcEv5_3nabSkzqhUSQ4I8-nSIDySWlOoV5sg2ijWOQvlh5I4kQGymECTttUDSW4VqH0RuQ8WoVJm6UYfW57FdNEuw7M2UEhUa8De8ESqit2XZrLqAIcawCHWoI_2zAbFwA" },

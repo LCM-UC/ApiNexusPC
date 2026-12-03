@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
+using System.Text;
 using Google.Apis.Auth.OAuth2;
 using Google.Cloud.Firestore;
+using Microsoft.OpenApi.Models;
 using ApiNexusPC.Models;
 using ApiNexusPC.Services;
 
@@ -72,9 +75,37 @@ builder.Services.AddSingleton(_ =>
 
 builder.Services.AddScoped<ComponenteRepository>();
 
-// 3. Swagger / OpenAPI UI
+// 3. Swagger / OpenAPI UI con soporte Bearer Token
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(c =>
+{
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "NexusPC Hardware API", Version = "v1" });
+    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Description = "Token obtenido en POST /api/auth/login. Ejemplo: Bearer {token}",
+        Name = "Authorization",
+        In = ParameterLocation.Header,
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "HMAC"
+    });
+    c.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        {
+            new OpenApiSecurityScheme
+            {
+                Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
+            },
+            Array.Empty<string>()
+        }
+    });
+});
+
+// 4. Credenciales de administrador configurables por entorno
+var adminUser = Environment.GetEnvironmentVariable("ADMIN_USER") ?? "admin";
+var adminEmail = Environment.GetEnvironmentVariable("ADMIN_EMAIL") ?? "admin@nexuspc.pe";
+var adminPassword = Environment.GetEnvironmentVariable("ADMIN_PASSWORD") ?? "admin123";
+var tokenSecret = Environment.GetEnvironmentVariable("ADMIN_TOKEN_SECRET") ?? "nexuspc-hmac-key-2026-prod";
 
 var app = builder.Build();
 
@@ -107,8 +138,58 @@ app.MapGet("/health", () => Results.Ok(new
     timestamp = DateTime.UtcNow
 }));
 
-// Endpoints REST para Componentes
-var api = app.MapGroup("/api/componentes");
+// Helpers de autenticación HMAC y errores Firestore
+static string Base64UrlEncode(byte[] bytes) =>
+    Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+static byte[] Base64UrlDecode(string input)
+{
+    var padded = input.Replace('-', '+').Replace('_', '/');
+    return Convert.FromBase64String(padded.PadRight(padded.Length + (4 - padded.Length % 4) % 4, '='));
+}
+
+static (string Token, DateTime ExpiresAtUtc) CreateAdminToken(string email, string secret)
+{
+    var expiresAt = DateTime.UtcNow.AddHours(24);
+    var payloadStr = $"{email}|{new DateTimeOffset(expiresAt).ToUnixTimeSeconds()}";
+    var payloadB64 = Base64UrlEncode(Encoding.UTF8.GetBytes(payloadStr));
+    using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+    var sigB64 = Base64UrlEncode(hmac.ComputeHash(Encoding.UTF8.GetBytes(payloadB64)));
+    return ($"{payloadB64}.{sigB64}", expiresAt);
+}
+
+static bool IsAuthorizedAdmin(HttpRequest request, string secret)
+{
+    var authHeader = request.Headers.Authorization.FirstOrDefault();
+    if (string.IsNullOrWhiteSpace(authHeader) || !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        return false;
+
+    var token = authHeader["Bearer ".Length..].Trim();
+    var parts = token.Split('.');
+    if (parts.Length != 2) return false;
+
+    using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+    var expectedSig = Base64UrlEncode(hmac.ComputeHash(Encoding.UTF8.GetBytes(parts[0])));
+    var expectedBytes = Encoding.UTF8.GetBytes(expectedSig);
+    var actualBytes = Encoding.UTF8.GetBytes(parts[1]);
+    if (expectedBytes.Length != actualBytes.Length || !CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+        return false;
+
+    try
+    {
+        var payload = Encoding.UTF8.GetString(Base64UrlDecode(parts[0]));
+        var fields = payload.Split('|');
+        if (fields.Length != 2 || !long.TryParse(fields[1], out var expUnix)) return false;
+        return DateTimeOffset.UtcNow.ToUnixTimeSeconds() <= expUnix;
+    }
+    catch
+    {
+        return false;
+    }
+}
+
+static IResult UnauthorizedAdminResult() =>
+    Results.Json(new { message = "Autenticación de administrador requerida.", code = "UNAUTHORIZED" }, statusCode: StatusCodes.Status401Unauthorized);
 
 static IResult FirestoreError(string contexto, Exception ex)
 {
@@ -117,6 +198,33 @@ static IResult FirestoreError(string contexto, Exception ex)
         new { message = "No se pudo completar la operación en Firestore en este momento.", detail = ex.Message, code = "FIRESTORE_ERROR" },
         statusCode: StatusCodes.Status503ServiceUnavailable);
 }
+
+// Endpoint de autenticación de administrador
+app.MapPost("/api/auth/login", (AdminLoginRequest req) =>
+{
+    var userInput = (req.Usuario ?? "").Trim();
+    var pwdInput = (req.Password ?? "").Trim();
+    var validUser = string.Equals(userInput, adminUser, StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(userInput, adminEmail, StringComparison.OrdinalIgnoreCase);
+
+    if (!validUser || pwdInput != adminPassword)
+    {
+        return Results.Json(new { message = "Credenciales de administrador inválidas.", code = "INVALID_CREDENTIALS" }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    var (token, expiresAtUtc) = CreateAdminToken(adminEmail, tokenSecret);
+    return Results.Ok(new
+    {
+        token,
+        nombre = "Administrador Nexus",
+        email = adminEmail,
+        rol = "ADMIN",
+        expiresAtUtc
+    });
+});
+
+// Endpoints REST para Componentes
+var api = app.MapGroup("/api/componentes");
 
 // Listar todos los componentes (con caché en memoria de 120s y respaldo ante fallos)
 api.MapGet("/", async (ComponenteRepository repo, CancellationToken ct) =>
@@ -145,9 +253,12 @@ api.MapGet("/{id}", async (string id, ComponenteRepository repo, CancellationTok
     }
 });
 
-// Crear nuevo componente
-api.MapPost("/", async (ComponenteInput input, ComponenteRepository repo, CancellationToken ct) =>
+// Crear nuevo componente (Requiere Admin)
+api.MapPost("/", async (HttpRequest httpRequest, ComponenteInput input, ComponenteRepository repo, CancellationToken ct) =>
 {
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
     if (string.IsNullOrWhiteSpace(input.Nombre))
         return Results.BadRequest(new { message = "El nombre del producto es obligatorio." });
     if (input.Precio < 0 || input.Stock < 0)
@@ -164,9 +275,12 @@ api.MapPost("/", async (ComponenteInput input, ComponenteRepository repo, Cancel
     }
 });
 
-// Actualizar componente con control de versiones y concurrencia optimista
-api.MapPut("/{id}", async (string id, ComponenteUpdate input, ComponenteRepository repo, CancellationToken ct) =>
+// Actualizar componente con control de versiones y concurrencia optimista (Requiere Admin)
+api.MapPut("/{id}", async (HttpRequest httpRequest, string id, ComponenteUpdate input, ComponenteRepository repo, CancellationToken ct) =>
 {
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
     if (string.IsNullOrWhiteSpace(input.Nombre) || input.Precio < 0 || input.Stock < 0)
         return Results.BadRequest(new { message = "Verifica nombre, precio y stock." });
 
@@ -187,9 +301,12 @@ api.MapPut("/{id}", async (string id, ComponenteUpdate input, ComponenteReposito
     }
 });
 
-// Borrado lógico (Soft delete) con verificación de versión
-api.MapDelete("/{id}", async (string id, int? baseVersion, ComponenteRepository repo, CancellationToken ct) =>
+// Borrado lógico (Soft delete) con verificación de versión (Requiere Admin)
+api.MapDelete("/{id}", async (HttpRequest httpRequest, string id, int? baseVersion, ComponenteRepository repo, CancellationToken ct) =>
 {
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
     try
     {
         var deleted = await repo.DeleteAsync(id, baseVersion ?? 1, ct);
@@ -205,9 +322,37 @@ api.MapDelete("/{id}", async (string id, int? baseVersion, ComponenteRepository 
     }
 });
 
-// Endpoint para sembrar catálogo inicial si la base de datos está vacía
-api.MapPost("/seed", async (ComponenteRepository repo, CancellationToken ct) =>
+// Endpoint público dedicado para descuento atómico de stock al finalizar compra
+api.MapPost("/checkout", async (CheckoutRequest request, ComponenteRepository repo, CancellationToken ct) =>
 {
+    if (request.Items is null || request.Items.Count == 0 || request.Items.Any(i => string.IsNullOrWhiteSpace(i.Id) || i.Cantidad <= 0))
+        return Results.BadRequest(new { message = "Lista de compra inválida." });
+
+    try
+    {
+        var updated = await repo.CheckoutAsync(request.Items, ct);
+        return Results.Ok(new { message = "Stock actualizado correctamente.", componentes = updated });
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { message = ex.Message });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { message = ex.Message, code = "STOCK_INSUFFICIENT" });
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError("POST /api/componentes/checkout", ex);
+    }
+});
+
+// Endpoint para sembrar catálogo inicial si la base de datos está vacía (Requiere Admin)
+api.MapPost("/seed", async (HttpRequest httpRequest, ComponenteRepository repo, CancellationToken ct) =>
+{
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
     try
     {
         var insertados = await repo.SeedInitialDataAsync(ct);
