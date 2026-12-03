@@ -12,6 +12,7 @@ public sealed class ComponenteRepository(FirestoreDb db)
     private static DateTime _cacheExpiresAtUtc = DateTime.MinValue;
 
     private CollectionReference Collection => db.Collection("componentes");
+    private CollectionReference PedidosCollection => db.Collection("pedidos");
 
     private static bool HasValidCache() =>
         _cachedItems is not null && DateTime.UtcNow < _cacheExpiresAtUtc;
@@ -39,7 +40,9 @@ public sealed class ComponenteRepository(FirestoreDb db)
 
             try
             {
-                var snapshot = await Collection.GetSnapshotAsync(ct);
+                var snapshot = await Collection
+                    .WhereEqualTo("Deleted", false)
+                    .GetSnapshotAsync(ct);
                 var items = snapshot.Documents
                     .Select(d =>
                     {
@@ -47,7 +50,6 @@ public sealed class ComponenteRepository(FirestoreDb db)
                         item.Id = d.Id;
                         return item;
                     })
-                    .Where(x => !x.Deleted)
                     .OrderBy(x => x.Nombre)
                     .ToList()
                     .AsReadOnly();
@@ -201,14 +203,27 @@ public sealed class ComponenteRepository(FirestoreDb db)
         return semillas.Count;
     }
 
-    public async Task<IReadOnlyList<Componente>> CheckoutAsync(IReadOnlyList<CheckoutItemInput> items, CancellationToken ct = default)
+    public async Task<(IReadOnlyList<Componente> Componentes, Pedido Pedido)> CheckoutAsync(CheckoutRequest request, CancellationToken ct = default)
     {
-        var grouped = items
+        var grouped = request.Items
             .GroupBy(i => i.Id)
             .Select(g => new CheckoutItemInput(g.Key, g.Sum(x => x.Cantidad)))
             .ToList();
 
-        var updatedItems = await db.RunTransactionAsync(async transaction =>
+        var rawOrderNum = (request.NumeroPedido ?? "").Trim().ToUpperInvariant();
+        var numeroPedido = !string.IsNullOrWhiteSpace(rawOrderNum) && !rawOrderNum.Contains('/')
+            ? rawOrderNum
+            : $"NX-{Random.Shared.Next(100000, 999999)}";
+
+        var cuponNorm = (request.Cupon ?? "").Trim().ToUpperInvariant();
+        var descuentoPorc = cuponNorm switch
+        {
+            "NEXUS10" or "OVERCLOCK" or "SILICON" => 0.10,
+            "CYBER20" => 0.20,
+            _ => 0.0
+        };
+
+        var result = await db.RunTransactionAsync(async transaction =>
         {
             var snapshots = new List<(DocumentReference Doc, Componente Item, int Cantidad)>();
 
@@ -230,21 +245,80 @@ public sealed class ComponenteRepository(FirestoreDb db)
                 snapshots.Add((doc, current, entry.Cantidad));
             }
 
-            var result = new List<Componente>();
+            var updatedComponentes = new List<Componente>();
+            var pedidoItems = new List<PedidoItem>();
             var now = DateTime.UtcNow;
+            double subtotal = 0;
+
             foreach (var (doc, current, cantidad) in snapshots)
             {
                 current.Stock -= cantidad;
                 current.Version++;
                 current.UpdatedAtUtc = now;
                 transaction.Set(doc, current);
-                result.Add(current);
+                updatedComponentes.Add(current);
+
+                subtotal += current.Precio * cantidad;
+                pedidoItems.Add(new PedidoItem
+                {
+                    Id = current.Id,
+                    Nombre = current.Nombre,
+                    Cantidad = cantidad,
+                    PrecioUnitario = current.Precio
+                });
             }
-            return result;
+
+            var descuento = Math.Round(subtotal * descuentoPorc, 2);
+            var baseImponible = Math.Max(0, subtotal - descuento);
+            var impuesto = Math.Round(baseImponible * 0.18, 2);
+            var total = Math.Round(baseImponible + impuesto, 2);
+
+            var pedido = new Pedido
+            {
+                Id = numeroPedido,
+                NumeroPedido = numeroPedido,
+                Items = pedidoItems,
+                Subtotal = Math.Round(subtotal, 2),
+                Descuento = descuento,
+                Cupon = descuentoPorc > 0 ? cuponNorm : null,
+                Impuesto = impuesto,
+                Total = total,
+                Estado = "PAGO CONFIRMADO",
+                CreatedAtUtc = now
+            };
+
+            transaction.Set(PedidosCollection.Document(numeroPedido), pedido);
+            return (updatedComponentes, pedido);
         }, cancellationToken: ct);
 
         InvalidateCache();
-        return updatedItems;
+        return (result.updatedComponentes, result.pedido);
+    }
+
+    public async Task<Pedido?> GetPedidoAsync(string numeroPedido, CancellationToken ct = default)
+    {
+        var clean = (numeroPedido ?? "").Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(clean) || clean.Contains('/')) return null;
+
+        var snap = await PedidosCollection.Document(clean).GetSnapshotAsync(ct);
+        if (!snap.Exists) return null;
+        var pedido = snap.ConvertTo<Pedido>();
+        pedido.Id = snap.Id;
+        return pedido;
+    }
+
+    public async Task<IReadOnlyList<Pedido>> GetPedidosAsync(CancellationToken ct = default)
+    {
+        var snapshot = await PedidosCollection.Limit(100).GetSnapshotAsync(ct);
+        return snapshot.Documents
+            .Select(d =>
+            {
+                var p = d.ConvertTo<Pedido>();
+                p.Id = d.Id;
+                return p;
+            })
+            .OrderByDescending(p => p.CreatedAtUtc)
+            .ToList();
     }
 
     public static List<Componente> ObtenerSemillas() => new()

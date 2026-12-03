@@ -64,4 +64,58 @@ public sealed record AdminLoginRequest(string Usuario, string Password);
 
 public sealed record CheckoutItemInput(string Id, int Cantidad);
 
-public sealed record CheckoutRequest(IReadOnlyList<CheckoutItemInput> Items);
+public sealed record CheckoutRequest(
+    IReadOnlyList<CheckoutItemInput> Items,
+    string? NumeroPedido = null,
+    string? Cupon = null
+);
+
+[FirestoreData]
+public sealed class PedidoItem
+{
+    [FirestoreProperty]
+    public string Id { get; set; } = "";
+
+    [FirestoreProperty]
+    public string Nombre { get; set; } = "";
+
+    [FirestoreProperty]
+    public int Cantidad { get; set; }
+
+    [FirestoreProperty]
+    public double PrecioUnitario { get; set; }
+}
+
+[FirestoreData]
+public sealed class Pedido
+{
+    [FirestoreDocumentId]
+    public string Id { get; set; } = "";
+
+    [FirestoreProperty]
+    public string NumeroPedido { get; set; } = "";
+
+    [FirestoreProperty]
+    public List<PedidoItem> Items { get; set; } = new();
+
+    [FirestoreProperty]
+    public double Subtotal { get; set; }
+
+    [FirestoreProperty]
+    public double Descuento { get; set; }
+
+    [FirestoreProperty]
+    public string? Cupon { get; set; }
+
+    [FirestoreProperty]
+    public double Impuesto { get; set; }
+
+    [FirestoreProperty]
+    public double Total { get; set; }
+
+    [FirestoreProperty]
+    public string Estado { get; set; } = "PAGO CONFIRMADO";
+
+    [FirestoreProperty]
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}

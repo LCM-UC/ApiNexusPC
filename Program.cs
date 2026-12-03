@@ -24,14 +24,15 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("frontend", policy =>
     {
-        if (!string.IsNullOrWhiteSpace(allowedOriginsEnv) && allowedOriginsEnv != "*")
+        var originsSource = !string.IsNullOrWhiteSpace(allowedOriginsEnv) ? allowedOriginsEnv : defaultOrigins;
+        if (originsSource == "*")
         {
-            var origins = allowedOriginsEnv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
+            policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
         }
         else
         {
-            policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+            var origins = originsSource.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
         }
     });
 });
@@ -322,7 +323,7 @@ api.MapDelete("/{id}", async (HttpRequest httpRequest, string id, int? baseVersi
     }
 });
 
-// Endpoint público dedicado para descuento atómico de stock al finalizar compra
+// Endpoint público dedicado para descuento atómico de stock y registro de pedido
 api.MapPost("/checkout", async (CheckoutRequest request, ComponenteRepository repo, CancellationToken ct) =>
 {
     if (request.Items is null || request.Items.Count == 0 || request.Items.Any(i => string.IsNullOrWhiteSpace(i.Id) || i.Cantidad <= 0))
@@ -330,8 +331,8 @@ api.MapPost("/checkout", async (CheckoutRequest request, ComponenteRepository re
 
     try
     {
-        var updated = await repo.CheckoutAsync(request.Items, ct);
-        return Results.Ok(new { message = "Stock actualizado correctamente.", componentes = updated });
+        var (componentes, pedido) = await repo.CheckoutAsync(request, ct);
+        return Results.Ok(new { message = "Stock actualizado y pedido registrado.", pedido, componentes });
     }
     catch (KeyNotFoundException ex)
     {
@@ -344,6 +345,37 @@ api.MapPost("/checkout", async (CheckoutRequest request, ComponenteRepository re
     catch (Exception ex)
     {
         return FirestoreError("POST /api/componentes/checkout", ex);
+    }
+});
+
+// Endpoints de Pedidos y Verificación de Garantía
+var pedidosApi = app.MapGroup("/api/pedidos");
+
+pedidosApi.MapGet("/{numeroPedido}", async (string numeroPedido, ComponenteRepository repo, CancellationToken ct) =>
+{
+    try
+    {
+        var pedido = await repo.GetPedidoAsync(numeroPedido, ct);
+        return pedido is null ? Results.NotFound(new { message = $"Pedido {numeroPedido} no encontrado." }) : Results.Ok(pedido);
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError($"GET /api/pedidos/{numeroPedido}", ex);
+    }
+});
+
+pedidosApi.MapGet("/", async (HttpRequest httpRequest, ComponenteRepository repo, CancellationToken ct) =>
+{
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
+    try
+    {
+        return Results.Ok(await repo.GetPedidosAsync(ct));
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError("GET /api/pedidos", ex);
     }
 });
 
