@@ -224,15 +224,60 @@ app.MapPost("/api/auth/login", (AdminLoginRequest req) =>
     });
 });
 
+// Endpoint centralizado de configuración comercial (tipo de cambio, IGV, cupones y estados)
+app.MapGet("/api/config", () => Results.Ok(new
+{
+    tipoCambioPen = ComponenteRepository.TipoCambioPen,
+    igvPorcentaje = ComponenteRepository.IgvPorcentaje,
+    cupones = ComponenteRepository.CuponesDescuento,
+    estadosPedido = ComponenteRepository.EstadosPedidoValidos
+}));
+
 // Endpoints REST para Componentes
 var api = app.MapGroup("/api/componentes");
 
-// Listar todos los componentes (con caché en memoria de 120s y respaldo ante fallos)
-api.MapGet("/", async (ComponenteRepository repo, CancellationToken ct) =>
+// Listar componentes con filtros opcionales (?categoria=&q=) y paginación (?page=&limit=)
+api.MapGet("/", async (string? categoria, string? q, int? page, int? limit, ComponenteRepository repo, CancellationToken ct) =>
 {
     try
     {
-        return Results.Ok(await repo.GetAllAsync(ct));
+        IEnumerable<Componente> items = await repo.GetAllAsync(ct);
+
+        if (!string.IsNullOrWhiteSpace(categoria) && !string.Equals(categoria, "todas", StringComparison.OrdinalIgnoreCase))
+        {
+            items = items.Where(c => string.Equals(c.Categoria, categoria.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var term = q.Trim();
+            items = items.Where(c =>
+                c.Nombre.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                c.Marca.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                c.Descripcion.Contains(term, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var filtered = items.ToList();
+
+        if (page.HasValue || limit.HasValue)
+        {
+            var pageNum = Math.Max(1, page ?? 1);
+            var pageSize = Math.Clamp(limit ?? 12, 1, 100);
+            var total = filtered.Count;
+            var totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)pageSize));
+            var pagedItems = filtered.Skip((pageNum - 1) * pageSize).Take(pageSize).ToList();
+
+            return Results.Ok(new
+            {
+                items = pagedItems,
+                total,
+                page = pageNum,
+                limit = pageSize,
+                totalPages
+            });
+        }
+
+        return Results.Ok(filtered);
     }
     catch (Exception ex)
     {
@@ -376,6 +421,28 @@ pedidosApi.MapGet("/", async (HttpRequest httpRequest, ComponenteRepository repo
     catch (Exception ex)
     {
         return FirestoreError("GET /api/pedidos", ex);
+    }
+});
+
+pedidosApi.MapPatch("/{numeroPedido}/estado", async (HttpRequest httpRequest, string numeroPedido, PedidoEstadoUpdate input, ComponenteRepository repo, CancellationToken ct) =>
+{
+    if (!IsAuthorizedAdmin(httpRequest, tokenSecret))
+        return UnauthorizedAdminResult();
+
+    try
+    {
+        var updated = await repo.UpdatePedidoEstadoAsync(numeroPedido, input.Estado, ct);
+        return updated is null
+            ? Results.NotFound(new { message = $"Pedido {numeroPedido} no encontrado." })
+            : Results.Ok(updated);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError($"PATCH /api/pedidos/{numeroPedido}/estado", ex);
     }
 });
 

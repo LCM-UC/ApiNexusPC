@@ -5,6 +5,23 @@ namespace ApiNexusPC.Services;
 
 public sealed class ComponenteRepository(FirestoreDb db)
 {
+    public const double TipoCambioPen = 3.75;
+    public const int IgvPorcentaje = 18;
+    public static readonly IReadOnlyDictionary<string, int> CuponesDescuento = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["NEXUS10"] = 10,
+        ["OVERCLOCK"] = 10,
+        ["SILICON"] = 10,
+        ["CYBER20"] = 20
+    };
+    public static readonly string[] EstadosPedidoValidos =
+    [
+        "PAGO CONFIRMADO",
+        "EN PREPARACIÓN",
+        "EN CAMINO",
+        "ENTREGADO"
+    ];
+
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(120);
     private static readonly SemaphoreSlim CacheLock = new(1, 1);
     private static IReadOnlyList<Componente>? _cachedItems;
@@ -216,12 +233,7 @@ public sealed class ComponenteRepository(FirestoreDb db)
             : $"NX-{Random.Shared.Next(100000, 999999)}";
 
         var cuponNorm = (request.Cupon ?? "").Trim().ToUpperInvariant();
-        var descuentoPorc = cuponNorm switch
-        {
-            "NEXUS10" or "OVERCLOCK" or "SILICON" => 0.10,
-            "CYBER20" => 0.20,
-            _ => 0.0
-        };
+        var descuentoPorc = CuponesDescuento.TryGetValue(cuponNorm, out var porc) ? porc / 100.0 : 0.0;
 
         var result = await db.RunTransactionAsync(async transaction =>
         {
@@ -270,7 +282,7 @@ public sealed class ComponenteRepository(FirestoreDb db)
 
             var descuento = Math.Round(subtotal * descuentoPorc, 2);
             var baseImponible = Math.Max(0, subtotal - descuento);
-            var impuesto = Math.Round(baseImponible * 0.18, 2);
+            var impuesto = Math.Round(baseImponible * (IgvPorcentaje / 100.0), 2);
             var total = Math.Round(baseImponible + impuesto, 2);
 
             var pedido = new Pedido
@@ -319,6 +331,26 @@ public sealed class ComponenteRepository(FirestoreDb db)
             })
             .OrderByDescending(p => p.CreatedAtUtc)
             .ToList();
+    }
+
+    public async Task<Pedido?> UpdatePedidoEstadoAsync(string numeroPedido, string estado, CancellationToken ct = default)
+    {
+        var clean = (numeroPedido ?? "").Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(clean) || clean.Contains('/')) return null;
+
+        var estadoNorm = (estado ?? "").Trim().ToUpperInvariant();
+        if (!EstadosPedidoValidos.Contains(estadoNorm))
+            throw new ArgumentException($"Estado inválido. Valores permitidos: {string.Join(", ", EstadosPedidoValidos)}.");
+
+        var doc = PedidosCollection.Document(clean);
+        var snap = await doc.GetSnapshotAsync(ct);
+        if (!snap.Exists) return null;
+
+        await doc.UpdateAsync("Estado", estadoNorm, cancellationToken: ct);
+        var pedido = snap.ConvertTo<Pedido>();
+        pedido.Id = snap.Id;
+        pedido.Estado = estadoNorm;
+        return pedido;
     }
 
     public static List<Componente> ObtenerSemillas() => new()

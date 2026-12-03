@@ -70,6 +70,8 @@ public sealed record CheckoutRequest(
     string? Cupon = null
 );
 
+public sealed record PedidoEstadoUpdate(string Estado);
+
 [FirestoreData]
 public sealed class PedidoItem
 {
