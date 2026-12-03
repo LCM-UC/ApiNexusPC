@@ -40,6 +40,23 @@ public sealed class ComponenteRepository(FirestoreDb db)
         _cacheExpiresAtUtc = DateTime.MinValue;
     }
 
+    private static IReadOnlyList<Componente> BuildFallbackSeeds()
+    {
+        var now = DateTime.UtcNow;
+        return ObtenerSemillas()
+            .Select((c, idx) =>
+            {
+                c.Id = $"seed-{idx + 1}";
+                c.Version = 1;
+                c.Deleted = false;
+                c.UpdatedAtUtc = now;
+                return c;
+            })
+            .OrderBy(x => x.Nombre)
+            .ToList()
+            .AsReadOnly();
+    }
+
     public async Task<IReadOnlyList<Componente>> GetAllAsync(CancellationToken ct = default)
     {
         if (HasValidCache())
@@ -80,8 +97,16 @@ public sealed class ComponenteRepository(FirestoreDb db)
             {
                 Console.Error.WriteLine($"[ComponenteRepository] Error al consultar Firestore, usando caché de respaldo: {ex.Message}");
                 _cachedItems = _lastKnownSnapshot;
-                _cacheExpiresAtUtc = DateTime.UtcNow.AddSeconds(30);
+                _cacheExpiresAtUtc = DateTime.UtcNow.AddSeconds(60);
                 return _lastKnownSnapshot;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[ComponenteRepository] Firestore inaccesible o sin cuota ({ex.Message}). Sirviendo catálogo semilla de respaldo por 120s.");
+                var fallback = BuildFallbackSeeds();
+                _cachedItems = fallback;
+                _cacheExpiresAtUtc = DateTime.UtcNow.Add(CacheTtl);
+                return fallback;
             }
         }
         finally
@@ -95,6 +120,11 @@ public sealed class ComponenteRepository(FirestoreDb db)
         if (HasValidCache())
         {
             return _cachedItems!.FirstOrDefault(x => x.Id == id);
+        }
+
+        if (id.StartsWith("seed-", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildFallbackSeeds().FirstOrDefault(x => x.Id == id);
         }
 
         var snap = await Collection.Document(id).GetSnapshotAsync(ct);
