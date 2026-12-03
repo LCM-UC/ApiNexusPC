@@ -6,11 +6,8 @@ using ApiNexusPC.Services;
 var builder = WebApplication.CreateBuilder(args);
 
 // Configuración de puerto para Render / Docker
-var renderPort = Environment.GetEnvironmentVariable("PORT");
-if (!string.IsNullOrWhiteSpace(renderPort))
-{
-    builder.WebHost.UseUrls($"http://0.0.0.0:{renderPort}");
-}
+var port = Environment.GetEnvironmentVariable("PORT") ?? "10000";
+builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 
 // 1. Configuración de CORS
 var defaultOrigins = string.Join(',', new[] {
@@ -113,6 +110,14 @@ app.MapGet("/health", () => Results.Ok(new
 // Endpoints REST para Componentes
 var api = app.MapGroup("/api/componentes");
 
+static IResult FirestoreError(string contexto, Exception ex)
+{
+    Console.Error.WriteLine($"[{contexto}] Error: {ex}");
+    return Results.Json(
+        new { message = "No se pudo completar la operación en Firestore en este momento.", detail = ex.Message, code = "FIRESTORE_ERROR" },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+}
+
 // Listar todos los componentes (con caché en memoria de 120s y respaldo ante fallos)
 api.MapGet("/", async (ComponenteRepository repo, CancellationToken ct) =>
 {
@@ -122,10 +127,7 @@ api.MapGet("/", async (ComponenteRepository repo, CancellationToken ct) =>
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"[GET /api/componentes] Error: {ex}");
-        return Results.Json(
-            new { message = "No se pudo consultar Firestore en este momento.", detail = ex.Message, code = "FIRESTORE_ERROR" },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        return FirestoreError("GET /api/componentes", ex);
     }
 });
 
@@ -139,10 +141,7 @@ api.MapGet("/{id}", async (string id, ComponenteRepository repo, CancellationTok
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"[GET /api/componentes/{id}] Error: {ex}");
-        return Results.Json(
-            new { message = "Error al consultar el componente en Firestore.", detail = ex.Message, code = "FIRESTORE_ERROR" },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        return FirestoreError($"GET /api/componentes/{id}", ex);
     }
 });
 
@@ -154,8 +153,15 @@ api.MapPost("/", async (ComponenteInput input, ComponenteRepository repo, Cancel
     if (input.Precio < 0 || input.Stock < 0)
         return Results.BadRequest(new { message = "El precio y el stock no pueden ser negativos." });
 
-    var created = await repo.CreateAsync(input, ct);
-    return Results.Created($"/api/componentes/{created.Id}", created);
+    try
+    {
+        var created = await repo.CreateAsync(input, ct);
+        return Results.Created($"/api/componentes/{created.Id}", created);
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError("POST /api/componentes", ex);
+    }
 });
 
 // Actualizar componente con control de versiones y concurrencia optimista
@@ -167,13 +173,17 @@ api.MapPut("/{id}", async (string id, ComponenteUpdate input, ComponenteReposito
     try
     {
         var updated = await repo.UpdateAsync(id, input, ct);
-        return updated is null 
-            ? Results.NotFound(new { message = $"Componente #{id} no encontrado." }) 
+        return updated is null
+            ? Results.NotFound(new { message = $"Componente #{id} no encontrado." })
             : Results.Ok(updated);
     }
     catch (InvalidOperationException ex)
     {
         return Results.Conflict(new { message = ex.Message, code = "VERSION_CONFLICT" });
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError($"PUT /api/componentes/{id}", ex);
     }
 });
 
@@ -189,14 +199,24 @@ api.MapDelete("/{id}", async (string id, int? baseVersion, ComponenteRepository 
     {
         return Results.Conflict(new { message = ex.Message, code = "VERSION_CONFLICT" });
     }
+    catch (Exception ex)
+    {
+        return FirestoreError($"DELETE /api/componentes/{id}", ex);
+    }
 });
 
 // Endpoint para sembrar catálogo inicial si la base de datos está vacía
 api.MapPost("/seed", async (ComponenteRepository repo, CancellationToken ct) =>
 {
-    var insertados = await repo.SeedInitialDataAsync(ct);
-    return Results.Ok(new { message = $"Se insertaron {insertados} componentes iniciales en Firestore.", total = insertados });
+    try
+    {
+        var insertados = await repo.SeedInitialDataAsync(ct);
+        return Results.Ok(new { message = $"Se insertaron {insertados} componentes iniciales en Firestore.", total = insertados });
+    }
+    catch (Exception ex)
+    {
+        return FirestoreError("POST /api/componentes/seed", ex);
+    }
 });
 
-var port = Environment.GetEnvironmentVariable("PORT") ?? "10000";
-app.Run($"http://0.0.0.0:{port}");
+app.Run();
